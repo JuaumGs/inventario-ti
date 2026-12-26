@@ -4,7 +4,7 @@ from datetime import date
 sys.path.insert(0, "..")
 import pytest
 from inventario import (adicionar, buscar, conectar, garantias_vencendo,
-                        listar, mudar_status, resumo)
+                        importar_csv, listar, mudar_status, resumo)
 
 @pytest.fixture()
 def con():
@@ -58,3 +58,32 @@ def test_banco_antigo_ganha_coluna_de_garantia(tmp_path):
     assert buscar(con, "VELHO1")[0]["garantia_ate"] is None
     adicionar(con, "monitor", "LG 24", "NOVO1", garantia="2027-06-30")
     assert buscar(con, "NOVO1")[0]["garantia_ate"] == "2027-06-30"
+
+def test_importar_csv_em_massa(con, tmp_path):
+    adicionar(con, "notebook", "Dell Latitude 5420", "JA-EXISTE")
+    arquivo = tmp_path / "parque.csv"
+    arquivo.write_text(
+        "tipo,modelo,numero_serie,usuario,setor,status,garantia_ate\n"
+        "notebook,Lenovo T14,IMP1,Maria,Financeiro,em_uso,2027-06-30\n"
+        "monitor,LG 24,JA-EXISTE,,,estoque,\n"
+        "mouse,Logitech M90,IMP2,,,status_errado,\n"
+        "teclado,ABNT2,,,,estoque,\n"
+        "desktop,HP ProDesk,IMP3,Carlos,Estoque,estoque,\n",
+        encoding="utf-8")
+    resultado = importar_csv(con, str(arquivo))
+    assert resultado["importados"] == 2
+    assert resultado["ignorados"] == 1
+    assert len(resultado["erros"]) == 2
+    assert "linha 4" in resultado["erros"][0] and "linha 5" in resultado["erros"][1]
+    importado = buscar(con, "IMP1")[0]
+    assert importado["usuario"] == "Maria" and importado["garantia_ate"] == "2027-06-30"
+    assert buscar(con, "IMP3")[0]["status"] == "estoque"
+    # Reimportar o mesmo arquivo não duplica o que já entrou.
+    de_novo = importar_csv(con, str(arquivo))
+    assert de_novo["importados"] == 0 and de_novo["ignorados"] == 3
+
+def test_importar_csv_sem_colunas_obrigatorias(con, tmp_path):
+    arquivo = tmp_path / "ruim.csv"
+    arquivo.write_text("nome,quantidade\nmouse,3\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        importar_csv(con, str(arquivo))

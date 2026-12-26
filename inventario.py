@@ -6,6 +6,7 @@ Uso:
     python inventario.py listar [--setor Financeiro] [--status em_uso]
     python inventario.py buscar ABC123
     python inventario.py status 1 manutencao
+    python inventario.py importar equipamentos.csv   # cadastro em massa via CSV
     python inventario.py relatorio [--csv equipamentos.csv] [--garantia-dias 30]
 """
 import argparse, csv, sqlite3, sys
@@ -78,6 +79,39 @@ def garantias_vencendo(con, dias=30, hoje=None):
         "AND garantia_ate <= ? AND status != 'baixado' ORDER BY garantia_ate, id",
         (limite,))]
 
+def importar_csv(con, caminho):
+    """Cadastra equipamentos em massa a partir de um CSV.
+
+    Colunas obrigatórias: tipo, modelo e serie (ou numero_serie). Opcionais:
+    usuario, setor, status e garantia (ou garantia_ate). Série já cadastrada
+    é ignorada e linha inválida vira erro reportado — uma linha ruim não
+    derruba a importação inteira, que é como planilha de parque chega.
+    """
+    with open(caminho, newline="", encoding="utf-8-sig") as arquivo:
+        leitor = csv.DictReader(arquivo)
+        colunas = {c.strip().lower() for c in (leitor.fieldnames or [])}
+        if not {"tipo", "modelo"} <= colunas or not ({"serie", "numero_serie"} & colunas):
+            raise ValueError("CSV precisa das colunas tipo, modelo e serie (ou numero_serie)")
+        resultado = {"importados": 0, "ignorados": 0, "erros": []}
+        for numero, linha in enumerate(leitor, start=2):
+            dados = {(chave or "").strip().lower(): (valor or "").strip()
+                     for chave, valor in linha.items() if chave}
+            try:
+                if not dados.get("tipo") or not dados.get("modelo") or not (dados.get("serie") or dados.get("numero_serie")):
+                    raise ValueError("tipo, modelo e serie são obrigatórios")
+                adicionar(con, dados["tipo"], dados["modelo"],
+                          dados.get("serie") or dados["numero_serie"],
+                          dados.get("usuario") or None, dados.get("setor") or None,
+                          dados.get("status") or "estoque",
+                          dados.get("garantia") or dados.get("garantia_ate") or None)
+                resultado["importados"] += 1
+            except sqlite3.IntegrityError:
+                con.rollback()
+                resultado["ignorados"] += 1
+            except ValueError as erro:
+                resultado["erros"].append(f"linha {numero}: {erro}")
+        return resultado
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--banco", default="inventario.db")
@@ -89,6 +123,7 @@ def main(argv=None):
     p = sub.add_parser("listar"); p.add_argument("--setor"); p.add_argument("--status")
     p = sub.add_parser("buscar"); p.add_argument("termo")
     p = sub.add_parser("status"); p.add_argument("id", type=int); p.add_argument("novo_status")
+    p = sub.add_parser("importar"); p.add_argument("arquivo", help="CSV com tipo, modelo, serie e opcionais")
     p = sub.add_parser("relatorio"); p.add_argument("--csv")
     p.add_argument("--garantia-dias", type=int, default=30,
                    help="alertar garantias vencidas ou vencendo neste prazo (padrão: 30)")
@@ -105,6 +140,13 @@ def main(argv=None):
             print(f"Total: {len(itens)}")
         elif args.comando == "status":
             print("Status atualizado." if mudar_status(con, args.id, args.novo_status) else "Equipamento não encontrado.")
+        elif args.comando == "importar":
+            resultado = importar_csv(con, args.arquivo)
+            print(f"Importados: {resultado['importados']} | ignorados (série duplicada): {resultado['ignorados']}")
+            for erro in resultado["erros"]:
+                print(f"  {erro}", file=sys.stderr)
+            if resultado["erros"]:
+                return 1
         elif args.comando == "relatorio":
             print("Resumo por status:", resumo(con))
             vencendo = garantias_vencendo(con, args.garantia_dias)
@@ -121,7 +163,7 @@ def main(argv=None):
                         ["id","tipo","modelo","numero_serie","usuario","setor","status","data_cadastro","garantia_ate"])
                     escritor.writeheader(); escritor.writerows(itens)
                 print(f"CSV exportado: {args.csv} ({len(itens)} equipamentos)")
-    except (ValueError, sqlite3.IntegrityError) as erro:
+    except (ValueError, OSError, sqlite3.IntegrityError) as erro:
         print(f"Erro: {erro}", file=sys.stderr); return 1
     return 0
 
