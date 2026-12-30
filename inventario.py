@@ -7,10 +7,12 @@ Uso:
     python inventario.py buscar ABC123
     python inventario.py status 1 manutencao
     python inventario.py importar equipamentos.csv   # cadastro em massa via CSV
+    python inventario.py transferir 1 --usuario Carlos --setor Suporte
+    python inventario.py historico 1                 # movimentações do equipamento
     python inventario.py relatorio [--csv equipamentos.csv] [--garantia-dias 30]
 """
 import argparse, csv, sqlite3, sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 STATUS = ["em_uso", "estoque", "manutencao", "baixado"]
 
@@ -26,8 +28,17 @@ def conectar(banco="inventario.db"):
     colunas = {linha[1] for linha in con.execute("PRAGMA table_info(equipamentos)")}
     if "garantia_ate" not in colunas:
         con.execute("ALTER TABLE equipamentos ADD COLUMN garantia_ate TEXT")
-        con.commit()
+    # Trilha de auditoria: quem ficou com o equipamento e quando mudou de status.
+    con.execute("""CREATE TABLE IF NOT EXISTS movimentacoes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        equipamento_id INTEGER NOT NULL REFERENCES equipamentos(id),
+        descricao TEXT NOT NULL, data TEXT NOT NULL)""")
+    con.commit()
     return con
+
+def _registrar(con, equipamento_id, descricao):
+    con.execute("INSERT INTO movimentacoes (equipamento_id, descricao, data) VALUES (?,?,?)",
+                (equipamento_id, descricao, datetime.now().isoformat(timespec="seconds")))
 
 def _validar_garantia(garantia):
     if garantia is None:
@@ -43,6 +54,9 @@ def adicionar(con, tipo, modelo, serie, usuario=None, setor=None, status="estoqu
     cur = con.execute(
         "INSERT INTO equipamentos (tipo, modelo, numero_serie, usuario, setor, status, data_cadastro, garantia_ate) VALUES (?,?,?,?,?,?,?,?)",
         (tipo, modelo, serie, usuario, setor, status, date.today().isoformat(), _validar_garantia(garantia)))
+    _registrar(con, cur.lastrowid,
+               f"cadastro ({status})" + (f" para {usuario}" if usuario else "")
+               + (f" no setor {setor}" if setor else ""))
     con.commit()
     return cur.lastrowid
 
@@ -61,9 +75,42 @@ def buscar(con, termo):
 def mudar_status(con, id_, status):
     if status not in STATUS:
         raise ValueError(f"status deve ser um de: {', '.join(STATUS)}")
-    cur = con.execute("UPDATE equipamentos SET status = ? WHERE id = ?", (status, id_))
+    atual = con.execute("SELECT status FROM equipamentos WHERE id = ?", (id_,)).fetchone()
+    if atual is None:
+        return False
+    if atual[0] != status:
+        con.execute("UPDATE equipamentos SET status = ? WHERE id = ?", (status, id_))
+        _registrar(con, id_, f"status: {atual[0]} -> {status}")
+        con.commit()
+    return True
+
+def transferir(con, id_, usuario, setor=None):
+    """Passa o equipamento para outra pessoa (e setor, se informado).
+
+    Equipamento baixado não é transferido: baixa é fim de vida no parque,
+    então reaproveitar exige mudar o status antes — assim o histórico
+    não mostra um bem baixado "em uso" com alguém.
+    """
+    if not (usuario or "").strip():
+        raise ValueError("usuário é obrigatório na transferência")
+    atual = con.execute("SELECT usuario, setor, status FROM equipamentos WHERE id = ?",
+                        (id_,)).fetchone()
+    if atual is None:
+        return False
+    if atual[2] == "baixado":
+        raise ValueError("equipamento baixado não pode ser transferido; mude o status antes")
+    novo_setor = setor if setor is not None else atual[1]
+    con.execute("UPDATE equipamentos SET usuario = ?, setor = ? WHERE id = ?",
+                (usuario.strip(), novo_setor, id_))
+    _registrar(con, id_,
+               f"transferência: {atual[0] or '-'} ({atual[1] or '-'}) -> "
+               f"{usuario.strip()} ({novo_setor or '-'})")
     con.commit()
-    return cur.rowcount > 0
+    return True
+
+def historico(con, id_):
+    return [dict(l) for l in con.execute(
+        "SELECT * FROM movimentacoes WHERE equipamento_id = ? ORDER BY id", (id_,))]
 
 def resumo(con):
     return {linha[0]: linha[1] for linha in con.execute(
@@ -124,6 +171,9 @@ def main(argv=None):
     p = sub.add_parser("buscar"); p.add_argument("termo")
     p = sub.add_parser("status"); p.add_argument("id", type=int); p.add_argument("novo_status")
     p = sub.add_parser("importar"); p.add_argument("arquivo", help="CSV com tipo, modelo, serie e opcionais")
+    p = sub.add_parser("transferir"); p.add_argument("id", type=int)
+    p.add_argument("--usuario", required=True); p.add_argument("--setor")
+    p = sub.add_parser("historico"); p.add_argument("id", type=int)
     p = sub.add_parser("relatorio"); p.add_argument("--csv")
     p.add_argument("--garantia-dias", type=int, default=30,
                    help="alertar garantias vencidas ou vencendo neste prazo (padrão: 30)")
@@ -140,6 +190,15 @@ def main(argv=None):
             print(f"Total: {len(itens)}")
         elif args.comando == "status":
             print("Status atualizado." if mudar_status(con, args.id, args.novo_status) else "Equipamento não encontrado.")
+        elif args.comando == "transferir":
+            print("Transferência registrada." if transferir(con, args.id, args.usuario, args.setor)
+                  else "Equipamento não encontrado.")
+        elif args.comando == "historico":
+            registros = historico(con, args.id)
+            for r in registros:
+                print(f"{r['data']}  {r['descricao']}")
+            if not registros:
+                print("Sem movimentações registradas para este equipamento.")
         elif args.comando == "importar":
             resultado = importar_csv(con, args.arquivo)
             print(f"Importados: {resultado['importados']} | ignorados (série duplicada): {resultado['ignorados']}")

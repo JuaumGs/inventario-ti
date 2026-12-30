@@ -87,3 +87,32 @@ def test_importar_csv_sem_colunas_obrigatorias(con, tmp_path):
     arquivo.write_text("nome,quantidade\nmouse,3\n", encoding="utf-8")
     with pytest.raises(ValueError):
         importar_csv(con, str(arquivo))
+
+def test_transferencia_e_historico(con):
+    from inventario import historico, transferir
+    id_ = adicionar(con, "notebook", "Dell Latitude 5420", "TR1", "Maria", "Financeiro", "em_uso")
+    assert transferir(con, id_, "Carlos", "Suporte")
+    item = buscar(con, "TR1")[0]
+    assert item["usuario"] == "Carlos" and item["setor"] == "Suporte"
+    # Sem --setor, mantém o setor atual.
+    assert transferir(con, id_, "Ana")
+    assert buscar(con, "TR1")[0]["setor"] == "Suporte"
+    descricoes = [r["descricao"] for r in historico(con, id_)]
+    assert descricoes[0].startswith("cadastro (em_uso) para Maria")
+    assert "Maria (Financeiro) -> Carlos (Suporte)" in descricoes[1]
+    assert "Carlos (Suporte) -> Ana (Suporte)" in descricoes[2]
+    assert not transferir(con, 999, "Ninguém")
+    with pytest.raises(ValueError):
+        transferir(con, id_, "  ")
+
+def test_historico_de_status_e_baixado_nao_transfere(con):
+    from inventario import historico, transferir
+    id_ = adicionar(con, "desktop", "HP ProDesk", "TR2", status="estoque")
+    mudar_status(con, id_, "manutencao")
+    mudar_status(con, id_, "manutencao")  # mesmo status: não polui o histórico
+    descricoes = [r["descricao"] for r in historico(con, id_)]
+    assert descricoes == ["cadastro (estoque)", "status: estoque -> manutencao"]
+    mudar_status(con, id_, "baixado")
+    with pytest.raises(ValueError):
+        transferir(con, id_, "Carlos")
+    assert historico(con, 999) == []
